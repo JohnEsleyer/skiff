@@ -3,18 +3,87 @@ package sshclient
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"skiff/pkg/store"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
+
+var knownHostsMu sync.Mutex
+
+func knownHostsPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(home, ".skiff")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "known_hosts"), nil
+}
+
+// tofuHostKeyCallback implements Trust-On-First-Use SSH host key verification
+// backed by ~/.skiff/known_hosts. Unknown hosts are recorded on first connect;
+// changed host keys are rejected to prevent MITM attacks.
+func tofuHostKeyCallback() ssh.HostKeyCallback {
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		knownHostsMu.Lock()
+		defer knownHostsMu.Unlock()
+
+		khPath, err := knownHostsPath()
+		if err != nil {
+			return fmt.Errorf("failed resolving known_hosts path: %w", err)
+		}
+
+		f, err := os.OpenFile(khPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return fmt.Errorf("failed opening known_hosts: %w", err)
+		}
+		_ = f.Close()
+
+		cb, err := knownhosts.New(khPath)
+		if err != nil {
+			return fmt.Errorf("failed parsing known_hosts (%s): %w", khPath, err)
+		}
+
+		if err := cb(hostname, remote, key); err == nil {
+			return nil
+		} else {
+			var keyErr *knownhosts.KeyError
+			if errors.As(err, &keyErr) {
+				if len(keyErr.Want) > 0 {
+					return fmt.Errorf(
+						"SSH host key changed for %s (got %s) — possible MITM or rebuilt VPS; verify fingerprint before removing the old entry in %s",
+						hostname, ssh.FingerprintSHA256(key), khPath,
+					)
+				}
+				line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
+				wf, werr := os.OpenFile(khPath, os.O_APPEND|os.O_WRONLY, 0600)
+				if werr != nil {
+					return fmt.Errorf("failed persisting host key to %s: %w", khPath, werr)
+				}
+				defer wf.Close()
+				if _, werr := fmt.Fprintln(wf, line); werr != nil {
+					return fmt.Errorf("failed writing host key to %s: %w", khPath, werr)
+				}
+				return nil
+			}
+			return fmt.Errorf("host key verification failed for %s: %w", hostname, err)
+		}
+	}
+}
 
 type Telemetry struct {
 	TotalRAMMB int     `json:"totalRamMb"`
@@ -68,7 +137,7 @@ func NewClient(cfg store.ServerConfig) (*Client, error) {
 	sshConfig := &ssh.ClientConfig{
 		User:            cfg.User,
 		Auth:            []ssh.AuthMethod{authMethod},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: tofuHostKeyCallback(),
 		Timeout:         10 * time.Second,
 	}
 

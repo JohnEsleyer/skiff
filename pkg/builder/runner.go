@@ -2,6 +2,7 @@ package builder
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -16,12 +17,16 @@ func NewRunner() *Runner {
 }
 
 func (r *Runner) RunCommand(dir, commandStr string, onLine func(string)) error {
+	return r.RunCommandContext(context.Background(), dir, commandStr, onLine)
+}
+
+func (r *Runner) RunCommandContext(ctx context.Context, dir, commandStr string, onLine func(string)) error {
 	var cmd *exec.Cmd
 
 	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/C", commandStr)
+		cmd = exec.CommandContext(ctx, "cmd", "/C", commandStr)
 	} else {
-		cmd = exec.Command("sh", "-c", commandStr)
+		cmd = exec.CommandContext(ctx, "sh", "-c", commandStr)
 	}
 
 	cmd.Dir = dir
@@ -63,6 +68,9 @@ func (r *Runner) RunCommand(dir, commandStr string, onLine func(string)) error {
 	waitErr := cmd.Wait()
 	wg.Wait()
 
+	if ctx.Err() != nil {
+		return fmt.Errorf("command '%s' cancelled: %w", strings.TrimSpace(commandStr), ctx.Err())
+	}
 	if waitErr != nil {
 		return fmt.Errorf("command '%s' exited with error: %w", strings.TrimSpace(commandStr), waitErr)
 	}

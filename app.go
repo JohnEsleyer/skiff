@@ -29,6 +29,45 @@ import (
 
 var versionRegexp = regexp.MustCompile(`[0-9]+\.[0-9]+(\.[0-9]+)?`)
 var releaseIDRegexp = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+var serviceNameRegexp = regexp.MustCompile(`^[A-Za-z0-9_.@-]+$`)
+
+func isSafeReleaseID(id string) bool {
+	s := strings.TrimSpace(id)
+	return s != "" && s != "." && s != ".." && releaseIDRegexp.MatchString(s)
+}
+
+func validateServiceName(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 || strings.HasPrefix(s, "-") || !serviceNameRegexp.MatchString(s) {
+		return "", fmt.Errorf("invalid service name: %q", raw)
+	}
+	return s, nil
+}
+
+func validateDBType(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "surrealdb":
+		return "surrealdb", nil
+	case "postgres", "postgresql":
+		return "postgres", nil
+	case "mysql", "mariadb":
+		return "mysql", nil
+	default:
+		return "", fmt.Errorf("unsupported database type: %q", raw)
+	}
+}
+
+func escapeERE(s string) string {
+	const specials = `\.^$*+?()[]{}|`
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(specials, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 type ExecCommandResult struct {
 	Command    string `json:"command"`
@@ -465,7 +504,12 @@ func (a *App) ControlServerService(serverID, serviceName, action string) error {
 		return fmt.Errorf("invalid service action: %s", action)
 	}
 
-	cmd := fmt.Sprintf("sudo systemctl %s %s", action, serviceName)
+	cleanSvc, err := validateServiceName(serviceName)
+	if err != nil {
+		return err
+	}
+
+	cmd := fmt.Sprintf("sudo systemctl %s %s", action, shellSingleQuote(cleanSvc))
 	_, err = client.RunCommand(cmd)
 	return err
 }
@@ -491,8 +535,8 @@ func (a *App) GetProjectDeploymentStatus(serverID, appDir, appName string) (*Pro
 	}
 
 	probeScript := fmt.Sprintf(`sh -c '
-APP_DIR="%s"
-APP_NAME="%s"
+APP_DIR="$1"
+APP_NAME="$2"
 if [ -d "$APP_DIR/current" ] || [ -d "$APP_DIR/releases" ]; then
   CURR=$(readlink "$APP_DIR/current" 2>/dev/null | xargs basename 2>/dev/null || echo "")
   COUNT=$(ls -1 "$APP_DIR/releases" 2>/dev/null | wc -l || echo "0")
@@ -504,7 +548,7 @@ if [ -d "$APP_DIR/current" ] || [ -d "$APP_DIR/releases" ]; then
 else
   echo "NOT_DEPLOYED"
 fi
-'`, appDir, slug)
+' _ %s %s`, shellSingleQuote(appDir), shellSingleQuote(slug))
 
 	out, err := client.RunCommand(probeScript)
 	if err != nil {
@@ -541,6 +585,10 @@ fi
 // ----------------- Column Releases Management & Deletion -----------------
 
 func (a *App) GetAppReleases(serverID, appDir string) ([]ReleaseInfo, error) {
+	cleanDir, err := validateAppEnvDir(appDir)
+	if err != nil {
+		return nil, err
+	}
 	srv, err := a.store.GetServer(serverID)
 	if err != nil {
 		return nil, err
@@ -552,7 +600,7 @@ func (a *App) GetAppReleases(serverID, appDir string) ([]ReleaseInfo, error) {
 	defer client.Close()
 
 	cmd := fmt.Sprintf(`sh -c '
-APP_DIR="%s"
+APP_DIR="$1"
 if [ ! -d "$APP_DIR/releases" ]; then
   exit 0
 fi
@@ -567,7 +615,7 @@ for r in $(ls -1dt "$APP_DIR/releases"/* 2>/dev/null); do
     echo "rel:$REL:$IS_C:$SZ:$DT"
   fi
 done
-'`, appDir)
+' _ %s`, shellSingleQuote(cleanDir))
 
 	out, err := client.RunCommand(cmd)
 	if err != nil {
@@ -593,7 +641,11 @@ done
 }
 
 func (a *App) DeleteAppRelease(serverID, appDir, releaseID string) error {
-	if !releaseIDRegexp.MatchString(releaseID) {
+	cleanDir, err := validateAppEnvDir(appDir)
+	if err != nil {
+		return err
+	}
+	if !isSafeReleaseID(releaseID) {
 		return fmt.Errorf("invalid release identifier")
 	}
 
@@ -608,16 +660,16 @@ func (a *App) DeleteAppRelease(serverID, appDir, releaseID string) error {
 	defer client.Close()
 
 	cmd := fmt.Sprintf(`sh -c '
-APP_DIR="%s"
-REL="%s"
+APP_DIR="$1"
+REL="$2"
 CURR=$(readlink "$APP_DIR/current" 2>/dev/null | xargs basename 2>/dev/null || echo "")
 if [ "$REL" = "$CURR" ]; then
   echo "CANNOT_DELETE_ACTIVE"
   exit 1
 fi
-rm -rf "$APP_DIR/releases/$REL"
+rm -rf -- "$APP_DIR/releases/$REL"
 echo "DELETED"
-'`, appDir, releaseID)
+' _ %s %s`, shellSingleQuote(cleanDir), shellSingleQuote(releaseID))
 
 	out, err := client.RunCommand(cmd)
 	if err != nil || strings.Contains(out, "CANNOT_DELETE_ACTIVE") {
@@ -627,7 +679,11 @@ echo "DELETED"
 }
 
 func (a *App) ActivateAppRelease(serverID, appDir, releaseID, restartCommand string) error {
-	if !releaseIDRegexp.MatchString(releaseID) {
+	cleanDir, err := validateAppEnvDir(appDir)
+	if err != nil {
+		return err
+	}
+	if !isSafeReleaseID(releaseID) {
 		return fmt.Errorf("invalid release identifier")
 	}
 
@@ -642,16 +698,18 @@ func (a *App) ActivateAppRelease(serverID, appDir, releaseID, restartCommand str
 	defer client.Close()
 
 	cmd := fmt.Sprintf(`sh -c '
-APP_DIR="%s"
-REL="%s"
+APP_DIR="$1"
+REL="$2"
 if [ ! -d "$APP_DIR/releases/$REL" ]; then
   echo "NOT_FOUND"
   exit 1
 fi
 ln -sfn "$APP_DIR/releases/$REL" "$APP_DIR/current"
-%s
 echo "ACTIVATED"
-'`, appDir, releaseID, restartCommand)
+' _ %s %s`, shellSingleQuote(cleanDir), shellSingleQuote(releaseID))
+	if restart := strings.TrimSpace(restartCommand); restart != "" {
+		cmd += fmt.Sprintf(" && ( %s )", restart)
+	}
 
 	_, err = client.RunCommand(cmd)
 	return err
@@ -659,32 +717,33 @@ echo "ACTIVATED"
 
 // DeleteProjectDeployment stops the app service, removes Caddy routing, wipes remote files, and deletes the recipe.
 func (a *App) DeleteProjectDeployment(serverID, projectID, appDir, appName string) error {
+	cleanDir, err := validateAppEnvDir(appDir)
+	if err != nil {
+		return err
+	}
+
 	srv, err := a.store.GetServer(serverID)
 	if err == nil {
 		client, cerr := sshclient.NewClient(*srv)
 		if cerr == nil {
 			defer client.Close()
-			cleanApp := sanitizeAppName(appName)
-			if appDir != "" {
-				base := filepath.Base(filepath.Clean(appDir))
-				if base != "" && base != "." && base != "/" {
-					cleanApp = sanitizeAppName(base)
-				}
-			}
+			cleanApp := appServiceSlug(cleanDir, appName)
 
 			cleanupCmd := fmt.Sprintf(`sh -c '
-APP_DIR="%s"
-APP_NAME="%s"
+APP_DIR="$1"
+APP_NAME="$2"
 systemctl stop "$APP_NAME" >/dev/null 2>&1 || true
 systemctl disable "$APP_NAME" >/dev/null 2>&1 || true
-rm -f "/etc/systemd/system/$APP_NAME.service"
-rm -f "/opt/skiff/caddy/conf.d/$APP_NAME.caddy"
+rm -f -- "/etc/systemd/system/$APP_NAME.service"
+rm -f -- "/opt/skiff/caddy/conf.d/$APP_NAME.caddy"
 systemctl reload caddy >/dev/null 2>&1 || caddy reload >/dev/null 2>&1 || true
-if [ -n "$APP_DIR" ] && [ "$APP_DIR" != "/" ] && [ "$APP_DIR" != "/opt" ] && [ "$APP_DIR" != "/opt/skiff" ]; then
-  rm -rf "$APP_DIR"
-fi
+case "$APP_DIR" in
+  /opt/skiff/apps/*)
+    rm -rf -- "$APP_DIR"
+    ;;
+esac
 systemctl daemon-reload
-'`, appDir, cleanApp)
+' _ %s %s`, shellSingleQuote(cleanDir), shellSingleQuote(cleanApp))
 			_, _ = client.RunCommand(cleanupCmd)
 		}
 	}
@@ -838,8 +897,9 @@ func writeCaddySnippet(client *sshclient.Client, cleanAppName, snippet string) e
 		return fmt.Errorf("failed to prepare master Caddyfile: %w", err)
 	}
 
-	writeCmd := fmt.Sprintf("echo '%s' | base64 -d > '/opt/skiff/caddy/conf.d/%s.caddy'",
-		encoded, cleanAppName)
+	writeCmd := fmt.Sprintf("echo %s | base64 -d > %s",
+		shellSingleQuote(encoded),
+		shellSingleQuote(fmt.Sprintf("/opt/skiff/caddy/conf.d/%s.caddy", cleanAppName)))
 	if _, err := client.RunCommand(writeCmd); err != nil {
 		return fmt.Errorf("failed to write Caddy snippet: %w", err)
 	}
@@ -884,8 +944,9 @@ func (a *App) ConfigureAppDomain(serverID, appName, domain string, targetPort in
 
 	// Check if another snippet already owns http://<server_ip> (F4 fix)
 	checkIPConflictCmd := fmt.Sprintf(
-		`grep -l "http://%s" /opt/skiff/caddy/conf.d/*.caddy 2>/dev/null | grep -v "/%s.caddy" || true`,
-		srv.Host, cleanApp)
+		`grep -El -- %s /opt/skiff/caddy/conf.d/*.caddy 2>/dev/null | grep -Fv -- %s || true`,
+		shellSingleQuote("http://"+escapeERE(srv.Host)+"([[:space:],{]|$)"),
+		shellSingleQuote("/"+cleanApp+".caddy"))
 	existingOwner, _ := client.RunCommand(checkIPConflictCmd)
 	includeDirectIP := strings.TrimSpace(existingOwner) == ""
 
@@ -904,7 +965,8 @@ func (a *App) GetAppDomainConfig(serverID, appName string) (*DomainRouteConfig, 
 	defer client.Close()
 
 	clean := sanitizeAppName(appName)
-	out, err := client.RunCommand(fmt.Sprintf("cat '/opt/skiff/caddy/conf.d/%s.caddy' 2>/dev/null || echo ''", clean))
+	out, err := client.RunCommand(fmt.Sprintf("cat %s 2>/dev/null || echo ''",
+		shellSingleQuote(fmt.Sprintf("/opt/skiff/caddy/conf.d/%s.caddy", clean))))
 	if err != nil || strings.TrimSpace(out) == "" {
 		return &DomainRouteConfig{AppName: appName, TLSMode: "auto", TargetPort: 8080, Active: false}, nil
 	}
@@ -952,8 +1014,8 @@ func (a *App) RemoveAppDomain(serverID, appName string) error {
 	}
 	defer client.Close()
 
-	cmd := fmt.Sprintf("rm -f '/opt/skiff/caddy/conf.d/%s.caddy' && (systemctl reload caddy >/dev/null 2>&1 || true)",
-		sanitizeAppName(appName))
+	cmd := fmt.Sprintf("rm -f -- %s && (systemctl reload caddy >/dev/null 2>&1 || true)",
+		shellSingleQuote(fmt.Sprintf("/opt/skiff/caddy/conf.d/%s.caddy", sanitizeAppName(appName))))
 	_, err = client.RunCommand(cmd)
 	return err
 }
@@ -1170,7 +1232,7 @@ func (a *App) SaveAppEnv(serverID, appDir, appName, content string, restartServi
 
 	if restartService {
 		slug := appServiceSlug(cleanDir, appName)
-		if _, err := client.RunCommand(fmt.Sprintf("sudo systemctl restart %s", slug)); err != nil {
+		if _, err := client.RunCommand(fmt.Sprintf("sudo systemctl restart %s", shellSingleQuote(slug))); err != nil {
 			return fmt.Errorf(".env saved but service restart failed: %w", err)
 		}
 	}
@@ -1717,17 +1779,29 @@ func (a *App) DeployProject(projectID string) error {
 	projects := a.store.GetProjects()
 	for _, p := range projects {
 		if p.ID == projectID {
-			go func(proj store.ProjectConfig) {
-				if err := a.pipeline.Execute(proj); err != nil {
+			ctx, err := a.pipeline.Begin(p.ID)
+			if err != nil {
+				return err
+			}
+			go func(proj store.ProjectConfig, deployCtx context.Context) {
+				defer a.pipeline.End(proj.ID)
+				if err := a.pipeline.ExecuteContext(deployCtx, proj); err != nil {
 					runtime.EventsEmit(a.ctx, "deploy:error", err.Error())
 				} else {
 					runtime.EventsEmit(a.ctx, "deploy:success", proj.ID)
 				}
-			}(p)
+			}(p, ctx)
 			return nil
 		}
 	}
 	return fmt.Errorf("project not found")
+}
+
+func (a *App) CancelDeploy(projectID string) error {
+	if !a.pipeline.Cancel(projectID) {
+		return fmt.Errorf("no active deployment for project: %s", projectID)
+	}
+	return nil
 }
 
 func (a *App) RollbackProject(projectID string) error {
@@ -1910,23 +1984,32 @@ func dbServiceName(dbType string) string {
 }
 
 func readDatabaseInfo(client *sshclient.Client, dbType string) (*DatabaseInfo, error) {
-	cmd := fmt.Sprintf("cat /opt/skiff/data/%s/info.json 2>/dev/null || echo '{}'", dbType)
+	safeType, err := validateDBType(dbType)
+	if err != nil {
+		return nil, err
+	}
+	cmd := fmt.Sprintf("cat %s 2>/dev/null || echo '{}'",
+		shellSingleQuote(fmt.Sprintf("/opt/skiff/data/%s/info.json", safeType)))
 	raw, err := client.RunCommand(cmd)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(raw) == "{}" || strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("database info for %s not found on VPS (was it provisioned?)", dbType)
+		return nil, fmt.Errorf("database info for %s not found on VPS (was it provisioned?)", safeType)
 	}
 
 	var info DatabaseInfo
 	if err := json.Unmarshal([]byte(raw), &info); err != nil {
-		return nil, fmt.Errorf("malformed database info for %s: %w", dbType, err)
+		return nil, fmt.Errorf("malformed database info for %s: %w", safeType, err)
 	}
 	return &info, nil
 }
 
 func (a *App) GetDatabaseInfo(serverID, dbType string) (*DatabaseInfo, error) {
+	safeType, err := validateDBType(dbType)
+	if err != nil {
+		return nil, err
+	}
 	srv, err := a.store.GetServer(serverID)
 	if err != nil {
 		return nil, err
@@ -1937,19 +2020,20 @@ func (a *App) GetDatabaseInfo(serverID, dbType string) (*DatabaseInfo, error) {
 	}
 	defer client.Close()
 
-	info, err := readDatabaseInfo(client, dbType)
+	info, err := readDatabaseInfo(client, safeType)
 	if err != nil {
 		return nil, err
 	}
 
-	status, _ := client.RunCommand(fmt.Sprintf("systemctl is-active %s 2>/dev/null || echo inactive", dbServiceName(dbType)))
+	status, _ := client.RunCommand(fmt.Sprintf("systemctl is-active %s 2>/dev/null || echo inactive",
+		shellSingleQuote(dbServiceName(safeType))))
 	info.Active = strings.TrimSpace(status) == "active"
 
-	if live := dbLiveVersion(client, dbType); live != "" {
+	if live := dbLiveVersion(client, safeType); live != "" {
 		info.Version = live
 	}
 
-	switch dbType {
+	switch safeType {
 	case "surrealdb":
 		info.SurrealistURI = fmt.Sprintf("ws://%s:%d/rpc", srv.Host, info.Port)
 		info.ConnectionString = fmt.Sprintf("http://%s:%s@%s:%d/sql", info.User, info.Password, srv.Host, info.Port)
@@ -1969,6 +2053,10 @@ func shellSingleQuote(s string) string {
 }
 
 func (a *App) BackupAndDownloadDatabase(serverID, dbType string) (string, error) {
+	safeType, err := validateDBType(dbType)
+	if err != nil {
+		return "", err
+	}
 	srv, err := a.store.GetServer(serverID)
 	if err != nil {
 		return "", err
@@ -1983,9 +2071,9 @@ func (a *App) BackupAndDownloadDatabase(serverID, dbType string) (string, error)
 	timestamp := time.Now().Format("20060102_150405")
 	var defaultFilename, dumpCmd, remoteFile string
 
-	switch dbType {
+	switch safeType {
 	case "surrealdb":
-		info, err := readDatabaseInfo(client, dbType)
+		info, err := readDatabaseInfo(client, safeType)
 		if err != nil {
 			return "", err
 		}
@@ -2007,8 +2095,6 @@ func (a *App) BackupAndDownloadDatabase(serverID, dbType string) (string, error)
 		defaultFilename = fmt.Sprintf("mysql_backup_%s.sql", timestamp)
 		remoteFile = fmt.Sprintf("/opt/skiff/backups/mysql_backup_%s.sql", timestamp)
 		dumpCmd = fmt.Sprintf("sudo mysqldump --all-databases > %s", shellSingleQuote(remoteFile))
-	default:
-		return "", fmt.Errorf("unsupported database type: %s", dbType)
 	}
 
 	localPath, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{

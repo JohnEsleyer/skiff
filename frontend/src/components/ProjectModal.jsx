@@ -76,6 +76,7 @@ const blankForm = (serverId) => ({
   restartCommand: "sudo systemctl restart my-app && sudo systemctl reload caddy",
   healthUrl: "",
   keepReleases: 3,
+  autoRollback: true,
   envVars: [],
   env: "",
 });
@@ -96,6 +97,7 @@ const normalize = (p) => {
     remoteSetupSteps: p.remoteSetupSteps || [],
     sharedFiles: p.sharedFiles ?? [".env", "uploads"],
     keepReleases: p.keepReleases ?? 3,
+    autoRollback: p.autoRollback ?? true,
     envVars,
     env: p.env || formatVarsToEnvText(envVars),
   };
@@ -812,16 +814,28 @@ export default function ProjectModal({
             />
           </div>
 
-          <div>
-            <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">Releases to Keep</label>
-            <input
-              type="number"
-              min={1}
-              max={20}
-              value={formData.keepReleases}
-              onChange={(e) => setFormData({ ...formData, keepReleases: Number(e.target.value) })}
-              className="w-32 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none focus:border-indigo-500"
-            />
+          <div className="flex items-end gap-6 flex-wrap">
+            <div>
+              <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">Releases to Keep</label>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={formData.keepReleases}
+                onChange={(e) => setFormData({ ...formData, keepReleases: Number(e.target.value) })}
+                className="w-32 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none pb-2">
+              <input
+                type="checkbox"
+                checked={formData.autoRollback ?? true}
+                onChange={(e) => setFormData({ ...formData, autoRollback: e.target.checked })}
+                className="accent-indigo-600 w-3.5 h-3.5"
+              />
+              <span>Auto-rollback if restart or health check fails</span>
+            </label>
           </div>
 
           <div className="pt-3 border-t border-slate-800 flex justify-end gap-2">

@@ -6,10 +6,16 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 
 	"skiff/pkg/sshclient"
+)
+
+var (
+	bootstrapVersionRegexp = regexp.MustCompile(`^[vV]?[0-9]+(\.[0-9]+){0,2}$`)
+	sqlIdentRegexp         = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 // StackConfig selects which purpose-built stack to provision.
@@ -63,8 +69,46 @@ func sqlEscape(s string) string {
 	return strings.ReplaceAll(s, `'`, `''`)
 }
 
+func mysqlEscape(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `'`, `''`)
+}
+
 func unitEscape(s string) string {
 	return strings.ReplaceAll(s, `%`, `%%`)
+}
+
+func envFileValue(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, "\r", "")
+	return `"` + s + `"`
+}
+
+func sanitizeVersion(raw, fallback string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "latest" || !bootstrapVersionRegexp.MatchString(v) {
+		return fallback
+	}
+	return v
+}
+
+func sanitizeSQLIdent(raw, fallback string) string {
+	id := strings.TrimSpace(raw)
+	if id == "" || !sqlIdentRegexp.MatchString(id) {
+		return fallback
+	}
+	return id
+}
+
+func sanitizeSurrealStorage(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "surrealkv", "file", "rocksdb":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "surrealkv"
+	}
 }
 
 // GenerateScript builds an idempotent provisioning script for the selected stack.
@@ -149,7 +193,7 @@ systemctl enable --now caddy 2>/dev/null || true
 	// Each deployed app provisions its own via its recipe's remote setup steps.
 	switch cfg.StackType {
 	case "surrealdb", "esper":
-		user := cfg.DbUser
+		user := strings.TrimSpace(cfg.DbUser)
 		if user == "" {
 			user = "admin"
 		}
@@ -157,19 +201,12 @@ systemctl enable --now caddy 2>/dev/null || true
 		if pass == "" {
 			pass = GeneratePassword()
 		}
-		storage := cfg.SurrealStorage
-		if storage == "" {
-			storage = "surrealkv"
-		}
-		version := strings.TrimSpace(cfg.Version)
-		if version == "" || version == "latest" {
-			version = "v3.3.0"
-		}
+		storage := sanitizeSurrealStorage(cfg.SurrealStorage)
+		version := sanitizeVersion(cfg.Version, "v3.3.0")
 		// Compare without the leading "v": `surreal version` prints "2.2.1".
-		wantVer := strings.TrimPrefix(version, "v")
+		wantVer := strings.TrimPrefix(strings.ToLower(version), "v")
 
-		launchCmd := fmt.Sprintf("surreal start --bind 0.0.0.0:8000 --user %s --pass %s --allow-all %s:/opt/skiff/data/surrealdb/db",
-			user, pass, storage)
+		launchCmd := fmt.Sprintf("surreal start --bind 0.0.0.0:8000 --allow-all %s:/opt/skiff/data/surrealdb/db", storage)
 
 		s.WriteString(fmt.Sprintf(`echo "==> [STEP:database] Configuring Clean-Slate SurrealDB %s (%s engine)..."
 INSTALL_NEEDED=1
@@ -189,6 +226,12 @@ fi
 ACTUAL_V=$(surreal version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
 if [ -z "$ACTUAL_V" ]; then ACTUAL_V="%s"; fi
 mkdir -p /opt/skiff/data/surrealdb
+chmod 700 /opt/skiff/data/surrealdb
+cat <<'SKIFFENV' > /opt/skiff/data/surrealdb/env
+SURREAL_USER=%s
+SURREAL_PASS=%s
+SKIFFENV
+chmod 600 /opt/skiff/data/surrealdb/env
 cat <<'SKIFFEOF' > /opt/skiff/data/surrealdb/info.json
 {
   "engine": "SurrealDB",
@@ -201,6 +244,7 @@ cat <<'SKIFFEOF' > /opt/skiff/data/surrealdb/info.json
   "command": "%s"
 }
 SKIFFEOF
+chmod 600 /opt/skiff/data/surrealdb/info.json
 # Record the actually installed version (sanitized digits/dots only, sed-safe)
 sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$ACTUAL_V\"/" /opt/skiff/data/surrealdb/info.json
 
@@ -211,6 +255,7 @@ After=network.target
 
 [Service]
 Type=simple
+EnvironmentFile=/opt/skiff/data/surrealdb/env
 ExecStart=/usr/local/bin/%s
 Restart=always
 RestartSec=3
@@ -228,28 +273,19 @@ echo "    [OK] SurrealDB $ACTUAL_V active on port 8000 (ws://0.0.0.0:8000/rpc)."
 			wantVer, version,
 			version, version,
 			version,
+			envFileValue(user), envFileValue(pass),
 			jsonEscape(version), jsonEscape(user), jsonEscape(pass),
 			jsonEscape(storage), jsonEscape(launchCmd),
 			unitEscape(launchCmd)))
 
 	case "postgres":
-		user := cfg.DbUser
-		if user == "" {
-			user = "skiff_user"
-		}
+		user := sanitizeSQLIdent(cfg.DbUser, "skiff_user")
 		pass := cfg.DbPassword
 		if pass == "" {
 			pass = GeneratePassword()
 		}
-		db := cfg.DbName
-		if db == "" {
-			db = "skiff_db"
-		}
-
-		pgVersion := strings.TrimSpace(cfg.Version)
-		if pgVersion == "" {
-			pgVersion = "16"
-		}
+		db := sanitizeSQLIdent(cfg.DbName, "skiff_db")
+		pgVersion := sanitizeVersion(cfg.Version, "16")
 
 		s.WriteString(fmt.Sprintf(`echo "==> [STEP:database] Configuring PostgreSQL %s..."
 # PGDG repository provides all supported major versions on any Ubuntu LTS
@@ -268,12 +304,15 @@ else
 fi
 
 systemctl enable --now postgresql
-sudo -u postgres psql -c "CREATE USER %s WITH PASSWORD '%s';" 2>/dev/null || true
-sudo -u postgres psql -c "CREATE DATABASE %s OWNER %s;" 2>/dev/null || true
-sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE %s TO %s;" 2>/dev/null || true
+sudo -u postgres psql <<'SKIFFSQL' 2>/dev/null || true
+CREATE USER %s WITH PASSWORD '%s';
+CREATE DATABASE %s OWNER %s;
+GRANT ALL PRIVILEGES ON DATABASE %s TO %s;
+SKIFFSQL
 
 ACTUAL_V=$(psql --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)
 mkdir -p /opt/skiff/data/postgres
+chmod 700 /opt/skiff/data/postgres
 cat <<'SKIFFEOF' > /opt/skiff/data/postgres/info.json
 {
   "engine": "PostgreSQL",
@@ -287,33 +326,25 @@ cat <<'SKIFFEOF' > /opt/skiff/data/postgres/info.json
   "command": "postgres -D /etc/postgresql/%s/main"
 }
 SKIFFEOF
+chmod 600 /opt/skiff/data/postgres/info.json
 [ -n "$ACTUAL_V" ] && sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$ACTUAL_V\"/" /opt/skiff/data/postgres/info.json || true
 echo "    [OK] PostgreSQL $ACTUAL_V active on port 5432."
 `,
 			pgVersion,
 			pgVersion, pgVersion, pgVersion, pgVersion,
-			sqlEscape(user), sqlEscape(pass), sqlEscape(db), sqlEscape(user),
-			sqlEscape(db), sqlEscape(user),
+			user, sqlEscape(pass), db, user,
+			db, user,
 			jsonEscape(pgVersion), jsonEscape(user), jsonEscape(pass), jsonEscape(db),
 			pgVersion))
 
 	case "mysql":
-		user := cfg.DbUser
-		if user == "" {
-			user = "skiff_user"
-		}
+		user := sanitizeSQLIdent(cfg.DbUser, "skiff_user")
 		pass := cfg.DbPassword
 		if pass == "" {
 			pass = GeneratePassword()
 		}
-		db := cfg.DbName
-		if db == "" {
-			db = "skiff_db"
-		}
-		wantVer := strings.TrimSpace(cfg.Version)
-		if wantVer == "" {
-			wantVer = "10.11"
-		}
+		db := sanitizeSQLIdent(cfg.DbName, "skiff_db")
+		wantVer := sanitizeVersion(cfg.Version, "10.11")
 
 		s.WriteString(fmt.Sprintf(`echo "==> [STEP:database] Configuring MariaDB %s..."
 if ! command -v mysql &>/dev/null; then
@@ -324,14 +355,18 @@ else
 fi
 
 systemctl enable --now mariadb
-mysql -e "CREATE DATABASE IF NOT EXISTS %s;" 2>/dev/null || true
-mysql -e "CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s';" 2>/dev/null || true
-mysql -e "GRANT ALL PRIVILEGES ON %s.* TO '%s'@'localhost'; FLUSH PRIVILEGES;" 2>/dev/null || true
+mysql <<'SKIFFSQL' 2>/dev/null || true
+CREATE DATABASE IF NOT EXISTS %s;
+CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s';
+GRANT ALL PRIVILEGES ON %s.* TO '%s'@'localhost';
+FLUSH PRIVILEGES;
+SKIFFSQL
 
 # Distro packages decide the exact MariaDB release; record what is real.
 ACTUAL_V=$(mariadb --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
 if [ -z "$ACTUAL_V" ]; then ACTUAL_V="%s"; fi
 mkdir -p /opt/skiff/data/mysql
+chmod 700 /opt/skiff/data/mysql
 cat <<'SKIFFEOF' > /opt/skiff/data/mysql/info.json
 {
   "engine": "MariaDB",
@@ -345,11 +380,12 @@ cat <<'SKIFFEOF' > /opt/skiff/data/mysql/info.json
   "command": "mysqld_safe --datadir=/var/lib/mysql"
 }
 SKIFFEOF
+chmod 600 /opt/skiff/data/mysql/info.json
 sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$ACTUAL_V\"/" /opt/skiff/data/mysql/info.json
 echo "    [OK] MariaDB $ACTUAL_V active on port 3306."
 `,
 			wantVer,
-			sqlEscape(db), sqlEscape(user), sqlEscape(pass), sqlEscape(db), sqlEscape(user),
+			db, user, mysqlEscape(pass), db, user,
 			jsonEscape(wantVer),
 			jsonEscape(wantVer),
 			jsonEscape(user), jsonEscape(pass), jsonEscape(db)))

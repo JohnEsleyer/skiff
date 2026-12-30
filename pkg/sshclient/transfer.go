@@ -31,7 +31,8 @@ func (c *Client) StreamTarOverSSH(baseDir string, rules []store.ArtifactRule, de
 	var remoteStderr bytes.Buffer
 	session.Stderr = &remoteStderr
 
-	cmd := fmt.Sprintf("mkdir -p '%s' && tar -xzf - -C '%s'", destDir, destDir)
+	quotedDest := "'" + strings.ReplaceAll(destDir, "'", "'\\''") + "'"
+	cmd := fmt.Sprintf("mkdir -p %s && tar -xzf - -C %s", quotedDest, quotedDest)
 	if err := session.Start(cmd); err != nil {
 		return fmt.Errorf("failed to start remote unpacker: %w", err)
 	}

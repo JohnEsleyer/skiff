@@ -53,3 +53,5 @@ dirs:
         enabled: true
         extensions:
             - go
+    _dev:
+        enabled: true

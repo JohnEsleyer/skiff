@@ -54,6 +54,7 @@ type ProjectConfig struct {
 	RestartCommand   string         `json:"restartCommand"`
 	HealthURL        string         `json:"healthUrl"`
 	KeepReleases     int            `json:"keepReleases"`
+	AutoRollback     *bool          `json:"autoRollback,omitempty"`
 	EnvVars          []EnvVar       `json:"envVars,omitempty"`
 	Env              string         `json:"env,omitempty"`
 }
@@ -97,17 +98,53 @@ func (m *Manager) load() error {
 }
 
 func (m *Manager) save() error {
-	bytes, err := json.MarshalIndent(m.data, "", "  ")
+	data, err := json.MarshalIndent(m.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(m.filePath, bytes, 0600)
+	dir := filepath.Dir(m.filePath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, m.filePath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (m *Manager) GetServers() []ServerConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.data.Servers
+	out := make([]ServerConfig, len(m.data.Servers))
+	copy(out, m.data.Servers)
+	return out
 }
 
 func (m *Manager) SaveServer(srv ServerConfig) error {
@@ -143,7 +180,9 @@ func (m *Manager) DeleteServer(id string) error {
 func (m *Manager) GetProjects() []ProjectConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.data.Projects
+	out := make([]ProjectConfig, len(m.data.Projects))
+	copy(out, m.data.Projects)
+	return out
 }
 
 func (m *Manager) SaveProject(proj ProjectConfig) error {

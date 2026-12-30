@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowLeftRight,
   Check,
   CheckCircle2,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   RotateCw,
   Server,
+  Square,
   Terminal,
   Trash2,
   Wrench,
@@ -55,6 +57,7 @@ export default function App() {
     activate: "idle",
     verify: "idle",
   });
+  const [hasStepState, setHasStepState] = useState(false);
 
   // Track deployed release state on the target VPS
   const [deploymentStatus, setDeploymentStatus] = useState(null);
@@ -128,31 +131,48 @@ export default function App() {
 
   const [remoteLogs, setRemoteLogs] = useState([]);
   const logBottomRef = useRef(null);
+  const activeProjectRef = useRef(activeProject);
+  const selectedServerRef = useRef(selectedServer);
+  const isDeployingRef = useRef(isDeploying);
+
+  useEffect(() => {
+    activeProjectRef.current = activeProject;
+  }, [activeProject]);
+
+  useEffect(() => {
+    selectedServerRef.current = selectedServer;
+  }, [selectedServer]);
+
+  useEffect(() => {
+    isDeployingRef.current = isDeploying;
+  }, [isDeploying]);
 
   useEffect(() => {
     loadData();
 
     if (window.runtime) {
       window.runtime.EventsOn("deploy:log", (msg) => setDeployLogs((prev) => [...prev, msg]));
-      window.runtime.EventsOn("deploy:step", (data) =>
-        setSteps((prev) => ({ ...prev, [data.step]: data.status }))
-      );
+      window.runtime.EventsOn("deploy:step", (data) => {
+        setHasStepState(true);
+        setSteps((prev) => ({ ...prev, [data.step]: data.status }));
+      });
 
       window.runtime.EventsOn("deploy:success", () => {
         setIsDeploying(false);
         addToast("success", "Deployment Complete", "Release active on VPS.");
-        refreshAppDeploymentStatus();
+        refreshDeploymentStatusFor(selectedServerRef.current, activeProjectRef.current);
       });
 
       window.runtime.EventsOn("deploy:done", () => {
         setIsDeploying(false);
-        refreshAppDeploymentStatus();
+        refreshDeploymentStatusFor(selectedServerRef.current, activeProjectRef.current);
       });
 
       window.runtime.EventsOn("deploy:error", (err) => {
         setDeployLogs((prev) => [...prev, `[ERROR] ${err}`]);
         setIsDeploying(false);
         addToast("error", "Deployment Error", err, 6000);
+        refreshDeploymentStatusFor(selectedServerRef.current, activeProjectRef.current);
       });
 
       window.runtime.EventsOn("remote:log", (line) =>
@@ -232,8 +252,21 @@ export default function App() {
     }
   };
 
-  const refreshAppDeploymentStatus = async (showToast = false) => {
-    if (!activeProject || !selectedServer || !window.go?.main?.App?.GetProjectDeploymentStatus) {
+  const loadReleasesListFor = async (srv, proj) => {
+    if (!proj || !srv || !window.go?.main?.App?.GetAppReleases) return;
+    setLoadingReleases(true);
+    try {
+      const rels = await window.go.main.App.GetAppReleases(srv.id, proj.appDir);
+      setReleasesList(rels || []);
+    } catch {
+      setReleasesList([]);
+    } finally {
+      setLoadingReleases(false);
+    }
+  };
+
+  const refreshDeploymentStatusFor = async (srv, proj, showToast = false) => {
+    if (!proj || !srv || !window.go?.main?.App?.GetProjectDeploymentStatus) {
       setDeploymentStatus(null);
       setReleasesList([]);
       return;
@@ -241,12 +274,12 @@ export default function App() {
     setIsRefreshingStatus(true);
     try {
       const res = await window.go.main.App.GetProjectDeploymentStatus(
-        selectedServer.id,
-        activeProject.appDir,
-        activeProject.name
+        srv.id,
+        proj.appDir,
+        proj.name
       );
       setDeploymentStatus(res);
-      await loadReleasesList();
+      await loadReleasesListFor(srv, proj);
       if (showToast) {
         addToast("info", "Refreshed", "Live deployment and release status updated.");
       }
@@ -257,21 +290,25 @@ export default function App() {
     }
   };
 
-  const loadReleasesList = async () => {
-    if (!activeProject || !selectedServer || !window.go?.main?.App?.GetAppReleases) return;
-    setLoadingReleases(true);
-    try {
-      const rels = await window.go.main.App.GetAppReleases(selectedServer.id, activeProject.appDir);
-      setReleasesList(rels || []);
-    } catch {
-      setReleasesList([]);
-    } finally {
-      setLoadingReleases(false);
-    }
-  };
+  const refreshAppDeploymentStatus = (showToast = false) =>
+    refreshDeploymentStatusFor(selectedServerRef.current, activeProjectRef.current, showToast);
+
+  const loadReleasesList = () =>
+    loadReleasesListFor(selectedServerRef.current, activeProjectRef.current);
 
   useEffect(() => {
-    refreshAppDeploymentStatus();
+    refreshDeploymentStatusFor(selectedServer, activeProject);
+    if (!isDeployingRef.current) {
+      setHasStepState(false);
+      setSteps({
+        preflight: "idle",
+        build: "idle",
+        transfer: "idle",
+        setup: "idle",
+        activate: "idle",
+        verify: "idle",
+      });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProject?.id, selectedServer?.id]);
 
@@ -417,6 +454,7 @@ export default function App() {
   const handleStartDeploy = async () => {
     if (!activeProject || isDeploying) return;
     setIsDeploying(true);
+    setHasStepState(true);
     setDeployCockpitTab("terminal");
     setDeployLogs([]);
     setSteps({ preflight: "idle", build: "idle", transfer: "idle", setup: "idle", activate: "idle", verify: "idle" });
@@ -427,6 +465,16 @@ export default function App() {
     } catch (err) {
       addToast("error", "Deployment Failure", String(err));
       setIsDeploying(false);
+    }
+  };
+
+  const handleCancelDeploy = async () => {
+    if (!activeProject) return;
+    try {
+      await window.go?.main?.App?.CancelDeploy?.(activeProject.id);
+      addToast("warning", "Cancelling Deploy", `Cancellation requested for ${activeProject.name}.`);
+    } catch (err) {
+      addToast("error", "Cancel Failed", String(err));
     }
   };
 
@@ -977,6 +1025,17 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
+                      {isDeploying && (
+                        <button
+                          type="button"
+                          onClick={handleCancelDeploy}
+                          className="px-3.5 py-2.5 bg-rose-600/90 hover:bg-rose-500 text-white rounded-xl font-bold flex items-center gap-1.5 shadow-lg shadow-rose-600/20 transition active:scale-95"
+                          title="Cancel active deployment"
+                        >
+                          <Square className="w-3.5 h-3.5 fill-white" />
+                          <span>Cancel</span>
+                        </button>
+                      )}
                       {isReallyDeployed ? (
                         <button
                           onClick={handleStartDeploy}
@@ -1189,9 +1248,18 @@ export default function App() {
                       { key: "activate", label: "5. Activation" },
                       { key: "verify", label: "6. Verification" },
                     ].map((st) => {
-                      const isStepSuccess = isReallyDeployed && !isDeploying ? true : steps[st.key] === "success";
-                      const isStepRunning = isDeploying && steps[st.key] === "running";
-                      const isStepFailed = isDeploying && steps[st.key] === "failed";
+                      const rawStatus = steps[st.key] || "idle";
+                      const effectiveStatus =
+                        hasStepState || isDeploying
+                          ? rawStatus
+                          : isReallyDeployed
+                          ? "success"
+                          : "idle";
+                      const isStepSuccess = effectiveStatus === "success";
+                      const isStepRunning = effectiveStatus === "running";
+                      const isStepFailed = effectiveStatus === "failed";
+                      const isStepWarning = effectiveStatus === "warning";
+                      const isStepSkipped = effectiveStatus === "skipped";
 
                       return (
                         <div
@@ -1203,13 +1271,19 @@ export default function App() {
                               ? "bg-indigo-950/40 border-indigo-500 text-indigo-300 animate-pulse"
                               : isStepFailed
                               ? "bg-rose-950/20 border-rose-500/40 text-rose-300"
+                              : isStepWarning
+                              ? "bg-amber-950/25 border-amber-500/50 text-amber-300"
+                              : isStepSkipped
+                              ? "bg-slate-900/40 border-slate-800/70 text-slate-500 opacity-75"
                               : "bg-slate-900/60 border-slate-800 text-slate-500"
                           }`}
                         >
                           <span className="font-semibold text-[10px] truncate">{st.label}</span>
                           {isStepSuccess && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
                           {isStepFailed && <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
+                          {isStepWarning && <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                           {isStepRunning && <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                          {isStepSkipped && <span className="text-[9px] font-mono text-slate-500 shrink-0">skip</span>}
                         </div>
                       );
                     })}

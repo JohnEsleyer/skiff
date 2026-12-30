@@ -65,15 +65,16 @@ const STACK_PRESETS = [
 ];
 
 function generateStrongPassword() {
-  const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*";
+  // Shell-, SQL-, and systemd-safe alphabet (~185 bits of entropy at 32 chars).
+  const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const cryptoObj = window.crypto || window.msCrypto;
   if (!cryptoObj?.getRandomValues) {
     return `skiff-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
   }
-  const values = new Uint32Array(20);
+  const values = new Uint32Array(32);
   cryptoObj.getRandomValues(values);
   let pass = "";
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 32; i++) {
     pass += chars[values[i] % chars.length];
   }
   return pass;
